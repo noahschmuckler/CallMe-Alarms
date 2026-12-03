@@ -9,6 +9,7 @@
 //
 // Tokens: "<link id>.<HMAC-SHA256(APPROVE_SIGNING_KEY, id|draft_id|expires)>". Only the link id is
 // stored; the signature is checked in constant time before any database lookup.
+import { SERIES_ACTIONS, patternText, nextDates, seriesConflict, t12, longDate } from './series.js';
 import { TZ, MAX_SNOOZES, localParts, iso, inQuietHours } from './policy.js';
 import { LIMITS, decideDraft } from './intake.js';
 
@@ -55,6 +56,18 @@ export async function checkDraft(env, d, now) {
   }
   const proposed = [];
   for (const c of commands) {
+    if (SERIES_ACTIONS.includes(c.action)) {   // a standing call: say the pattern in words and the next 3 dates
+      const today = localParts(now).date;
+      if (c.action !== 'end_series') {
+        const sv = { ...c, days: c.days };
+        lines.push(`${c.action === 'replace_series' ? 'CHANGE SERIES ' + c.series_id + ' to: ' : 'NEW SERIES: '}"${c.label}", ${patternText(sv)} (${policyText(c.policy || {})}${c.pushover_alert ? ', Pushover alert at each call' : ''})`);
+        lines.push('Next: ' + nextDates(sv, today, 3).map(d => `${longDate(d.date)} ${t12(d.at)}`).join('; '));
+      } else lines.push(`END SERIES ${c.series_id}${c.end_date ? ' after ' + longDate(c.end_date) : ''}`);
+      const problem = await seriesConflict(env, c);
+      if (problem && c.action !== 'create_series') problems.push(problem);
+      else if (problem && !/already proposed/.test(problem)) problems.push(problem);
+      continue;
+    }
     if (c.action === 'cancel') {
       const t = await env.DB.prepare('SELECT r.status,s.revision FROM reminders r LEFT JOIN schedules s ON s.id=r.schedule_id WHERE r.reminder_id=?').bind(c.reminder_id).first();
       lines.push(`CANCEL ${c.reminder_id}`);
@@ -81,6 +94,7 @@ export async function checkDraft(env, d, now) {
       flags.push(`"${c.label}" (${when(ms)}) is within 15 minutes of armed call "${a.label}" (${when(a.ms)}).`);
     for (const o of proposed) if (Math.abs(o.ms - ms) <= CLASH_MS) flags.push(`"${c.label}" and "${o.label}" in this draft are within 15 minutes of each other.`);
     proposed.push({ ms, label: c.label });
+    if (c.replaces_default) lines.push(`Replaces the default wake-up that day (${c.replaces_default}); you will get one call, not two.`);
   }
   return { ok: !problems.length, problems, flags, lines, expires };
 }

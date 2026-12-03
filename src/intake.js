@@ -2,11 +2,12 @@
 // Intake only ever stages inert drafts. Only the owner's approval in the app,
 // bound to the exact draft content, creates or cancels a schedule.
 import { TZ, MAX_SNOOZES, localParts, iso, inQuietHours, KEEP_CALLING_CAP_MINUTES } from './policy.js';
+import { SERIES_ACTIONS, KINDS, normalizeSeriesCommand, seriesContent, seriesConflict, approveSeries, seriesReceipt, ensureOccurrence, defaultWakeOn, patternText } from './series.js';
 
 export const LIMITS = { bodyBytes: 65536, commandsPerSubmission: 30, pendingDrafts: 10, commandsPerHour: 120, draftDays: 7 };
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
 const TIME_RE = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}):00(?:\.0+)?([+-]\d{2}:\d{2})$/;
-const CREATE_KEYS = ['version','action','command_id','reminder_id','label','planned_text_at','call_at','timezone','message','policy'];
+const CREATE_KEYS = ['version','action','command_id','reminder_id','label','planned_text_at','call_at','timezone','message','policy','kind'];
 const CANCEL_KEYS = ['version','action','command_id','reminder_id','expected_revision'];
 const REPLACE_KEYS = [...CREATE_KEYS, 'expected_revision', 'new_reminder_id'];
 const POLICY_KEYS = ['repeats','snooze_minutes','max_snoozes','if_unacknowledged','retry_every_minutes','max_retries','allow_quiet_hours'];
@@ -16,7 +17,7 @@ export class IntakeError extends Error {
   constructor(status, error, problems) { super(error); this.status = status; this.error = error; this.problems = problems; }
 }
 
-async function sha256(text) {
+export async function sha256(text) {
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 // Stable JSON (sorted keys) so the same content always hashes the same.
@@ -77,12 +78,14 @@ function normalizeCommand(c, now) {
   if (!c || typeof c !== 'object' || Array.isArray(c)) throw Error('must be an object');
   if (c.version !== 1) throw Error('"version" must be 1');
   if (typeof c.command_id !== 'string' || !ID_RE.test(c.command_id)) throw Error('"command_id" must be 1-100 letters, digits, or . _ : -');
+  if (SERIES_ACTIONS.includes(c.action)) { const n = normalizeSeriesCommand(c, now); n.reminder_id = n.series_id; return n; }
   if (typeof c.reminder_id !== 'string' || !ID_RE.test(c.reminder_id)) throw Error('"reminder_id" must be 1-100 letters, digits, or . _ : -');
   if (c.action === 'cancel') {
     unknownKeys(c, CANCEL_KEYS, 'cancel command');
     return { action: 'cancel', command_id: c.command_id, reminder_id: c.reminder_id, expected_revision: intIn(c.expected_revision, 1, 1e6, 'expected_revision') };
   }
-  if (c.action !== 'create' && c.action !== 'replace') throw Error('"action" must be "create", "cancel" or "replace"');
+  if (c.action !== 'create' && c.action !== 'replace') throw Error('"action" must be "create", "cancel", "replace", "create_series", "replace_series" or "end_series"');
+  if (c.kind !== undefined && !KINDS.includes(c.kind)) throw Error(`"kind" must be one of ${KINDS.join(', ')}`);
   const replacing = c.action === 'replace';
   unknownKeys(c, replacing ? REPLACE_KEYS : CREATE_KEYS, c.action + ' command');
   let expected_revision, new_reminder_id;
@@ -110,12 +113,13 @@ function normalizeCommand(c, now) {
     call_at: c.call_at, planned_text_at: planned ? c.planned_text_at : null, timezone: TZ, policy,
     local: { date: call.date, at: call.at, offset: call.offset },
   };
+  if (c.kind !== undefined) out.kind = c.kind;
   if (replacing) { out.expected_revision = expected_revision; out.new_reminder_id = new_reminder_id; }
   return out;
 }
 
 // The reminder's content (everything except which command delivered it).
-const reminderContent = c => canonical({ label: c.label, message: c.message, call_at: c.call_at, planned_text_at: c.planned_text_at, policy: c.policy });
+const reminderContent = c => canonical({ label: c.label, message: c.message, call_at: c.call_at, planned_text_at: c.planned_text_at, policy: c.policy, kind: c.kind });
 
 export function parseSubmission(text, now) {
   let raw = String(text).trim();
@@ -149,7 +153,8 @@ export function parseSubmission(text, now) {
   });
   if (problems.length) throw new IntakeError(400, 'invalid_proposal', problems);
   if (!title) title = commands.length === 1
-    ? (commands[0].action === 'cancel' ? 'Cancel ' + commands[0].reminder_id : commands[0].action === 'replace' ? 'Change: ' + commands[0].label : commands[0].label)
+    ? ({ cancel: 'Cancel ' + commands[0].reminder_id, replace: 'Change: ' + commands[0].label, create_series: 'Series: ' + commands[0].label,
+        replace_series: 'Change series: ' + commands[0].label, end_series: 'End series ' + commands[0].series_id }[commands[0].action] || commands[0].label)
     : `${commands.length} proposed changes`;
   return { title, note, commands };
 }
@@ -161,13 +166,21 @@ export async function submit(env, text, via, now = Date.now()) {
   const receipts = [], fresh = [], conflicts = [];
   for (const c of commands) {
     c.hash = await sha256(canonical({ ...c, local: undefined }));
-    if (c.action !== 'cancel') c.content_hash = await sha256(reminderContent(c));
+    if (SERIES_ACTIONS.includes(c.action)) c.content_hash = c.action === 'end_series' ? null : await sha256(seriesContent(c));
+    else if (c.action !== 'cancel') c.content_hash = await sha256(reminderContent(c));
     const prior = await env.DB.prepare('SELECT * FROM commands WHERE command_id=?').bind(c.command_id).first();
     if (prior) {
       if (prior.hash !== c.hash) conflicts.push(`command_id "${c.command_id}" was already used for different content. Use a new command_id.`);
       else receipts.push({ ...(await receipt(env, c.command_id)), duplicate: true });
       continue;
     }
+    if (SERIES_ACTIONS.includes(c.action)) {
+      const problem = await seriesConflict(env, c);
+      if (problem) conflicts.push(problem); else fresh.push(c);
+      continue;
+    }
+    // A day of an approved series can be skipped or moved before it enters the 7-day window.
+    if (c.action !== 'create') await ensureOccurrence(env, c.reminder_id, now);
     // The reminder this command would create: its own id for a create, new_reminder_id for a replace.
     const newId = c.action === 'create' ? c.reminder_id : c.action === 'replace' ? c.new_reminder_id : null;
     if (newId) {
@@ -183,6 +196,11 @@ export async function submit(env, text, via, now = Date.now()) {
       if (!rem) { conflicts.push(`reminder_id "${c.reminder_id}" is not an approved reminder; nothing to ${verb}.`); continue; }
       if (c.action === 'replace' && rem.status !== 'active') { conflicts.push(`reminder_id "${c.reminder_id}" was already ${rem.status}${rem.replaced_by ? ' by ' + rem.replaced_by : ''}; nothing to replace.`); continue; }
       if (rem.revision !== null && rem.revision !== c.expected_revision) { conflicts.push(`reminder_id "${c.reminder_id}" is at revision ${rem.revision}, not ${c.expected_revision}. Check the current receipt; nothing was changed.`); continue; }
+    }
+    // A one-off wake call on a default-wake-up morning replaces that day's default; it never adds a second call.
+    if (c.action === 'create' && c.kind === 'wake') {
+      const d = await defaultWakeOn(env, c.local.date, now);
+      if (d && d.reminder_id !== c.reminder_id) c.replaces_default = d.reminder_id;
     }
     fresh.push(c);
   }
@@ -223,7 +241,8 @@ export async function decideDraft(env, id, hash, approve, now = Date.now()) {
   const claim = await env.DB.prepare("UPDATE drafts SET status='approving' WHERE id=? AND status='pending' AND hash=?").bind(id, hash).run();
   if (!claim.meta.changes) return { error: 'This draft is no longer waiting for review.' };
   const results = [];
-  for (const c of commands) results.push(c.action === 'create' ? await approveCreate(env, d, c, now)
+  for (const c of commands) results.push(SERIES_ACTIONS.includes(c.action) ? await approveSeries(env, c, now)
+    : c.action === 'create' ? await approveCreate(env, d, c, now)
     : c.action === 'replace' ? await approveReplace(env, d, c, now) : await approveCancel(env, c, now));
   const summary = results.map(r => `${r.label}: ${r.text}`).join('; ');
   await env.DB.prepare("UPDATE drafts SET status='approved',decided_at=?,result=? WHERE id=?").bind(iso(now), summary.slice(0, 2000), id).run();
@@ -239,10 +258,17 @@ async function approveCreate(env, d, c, now) {
   const count = await env.DB.prepare('SELECT count(*) AS n FROM schedules').first();
   if (count.n >= 100) { await setState('rejected', 'Schedule limit (100) reached'); return { label, text: 'not scheduled, schedule limit reached' }; }
   const sid = crypto.randomUUID(), p = c.policy;
-  await setState('approved', 'Approved by Noah', [
-    env.DB.prepare(`INSERT INTO schedules(id,label,at,days,once_date,message,repeats,enabled,created_at,snooze_minutes,max_snoozes,retry_minutes,max_retries,until_ack,late_ok,revision,reminder_id,source)
-      VALUES(?,?,?,'once',?,?,?,1,?,?,?,?,?,?,?,1,?,?)`).bind(sid, label, c.local.at, c.local.date, c.message, p.repeats, iso(now), p.snooze_minutes, p.max_snoozes,
-      p.retry_every_minutes, p.max_retries, p.if_unacknowledged === 'keep_calling' ? 1 : 0, p.allow_quiet_hours ? 1 : 0, c.reminder_id, 'proposal:' + d.id),
+  // A one-off wake call replaces that morning's default wake-up (never two calls), if it has not rung yet.
+  const def = c.kind === 'wake' ? await defaultWakeOn(env, c.local.date, now) : null;
+  const replaceDefault = def ? [
+    env.DB.prepare('UPDATE schedules SET enabled=0 WHERE id=? AND NOT EXISTS (SELECT 1 FROM runs WHERE schedule_id=?)').bind(def.schedule_id, def.schedule_id),
+    env.DB.prepare("UPDATE reminders SET status='replaced',replaced_by=? WHERE reminder_id=? AND status='active' AND NOT EXISTS (SELECT 1 FROM runs WHERE schedule_id=?)").bind(c.reminder_id, def.reminder_id, def.schedule_id),
+  ] : [];
+  await setState('approved', def ? `Approved by Noah; replaces the default wake-up (${def.reminder_id})` : 'Approved by Noah', [
+    ...replaceDefault,
+    env.DB.prepare(`INSERT INTO schedules(id,label,at,days,once_date,message,repeats,enabled,created_at,snooze_minutes,max_snoozes,retry_minutes,max_retries,until_ack,late_ok,revision,reminder_id,source,kind)
+      VALUES(?,?,?,'once',?,?,?,1,?,?,?,?,?,?,?,1,?,?,?)`).bind(sid, label, c.local.at, c.local.date, c.message, p.repeats, iso(now), p.snooze_minutes, p.max_snoozes,
+      p.retry_every_minutes, p.max_retries, p.if_unacknowledged === 'keep_calling' ? 1 : 0, p.allow_quiet_hours ? 1 : 0, c.reminder_id, 'proposal:' + d.id, c.kind || null),
     env.DB.prepare("INSERT INTO reminders(reminder_id,content_hash,schedule_id,command_id,call_at,planned_text_at,status,created_at) VALUES(?,?,?,?,?,?,'active',?)")
       .bind(c.reminder_id, c.content_hash, sid, c.command_id, c.call_at, c.planned_text_at, iso(now)),
   ]);
@@ -255,6 +281,7 @@ async function approveCancel(env, c, now) {
   const rem = await env.DB.prepare('SELECT * FROM reminders WHERE reminder_id=?').bind(c.reminder_id).first();
   if (!rem) return done('conflict', 'Unknown reminder; nothing changed.');
   if (rem.status === 'cancelled') return done('cancelled', 'Already cancelled.');
+  if (rem.status === 'skipped') return done('skipped', 'Already skipped.');
   if (rem.status === 'replaced') return done('nothing_pending', `Already replaced by ${rem.replaced_by}; cancel that reminder instead. Nothing changed.`);
   const s = await env.DB.prepare('SELECT * FROM schedules WHERE id=?').bind(rem.schedule_id).first();
   if (s && s.revision !== c.expected_revision) return done('conflict', `Reminder is at revision ${s.revision}, not ${c.expected_revision}; nothing changed.`);
@@ -264,15 +291,20 @@ async function approveCancel(env, c, now) {
   const before = await count('SELECT count(*) AS n FROM runs WHERE schedule_id=?');
   if (!s.enabled && !pendingCalls && !await count('SELECT count(*) AS n FROM runs WHERE schedule_id=? AND decided=0'))
     return done('nothing_pending', 'No pending call to cancel (it already finished or was turned off). Nothing changed.');
+  // A day of a series is "skipped", not cancelled: the series continues and a skip never escalates.
+  const skip = !!s.series_id && !before.n;
   // One atomic step: the dispatcher only claims enabled schedules and pending follow-ups.
   await env.DB.batch([
     env.DB.prepare('UPDATE schedules SET enabled=0 WHERE id=?').bind(rem.schedule_id),
     env.DB.prepare("UPDATE followups SET status='cancelled' WHERE schedule_id=? AND status='pending'").bind(rem.schedule_id),
     env.DB.prepare('UPDATE runs SET halt=1 WHERE schedule_id=? AND decided=0').bind(rem.schedule_id),
-    env.DB.prepare("UPDATE reminders SET status='cancelled' WHERE reminder_id=?").bind(c.reminder_id),
+    env.DB.prepare('UPDATE reminders SET status=? WHERE reminder_id=?').bind(skip ? 'skipped' : 'cancelled', c.reminder_id),
+    ...(skip ? [env.DB.prepare("INSERT INTO events(at,schedule_id,reminder_id,fire_key,call_id,kind,call_status,digits,outcome) VALUES(?,?,?,?,NULL,'skip',NULL,NULL,'skipped')")
+      .bind(iso(now), rem.schedule_id, c.reminder_id, 'skip|' + c.reminder_id)] : []),
   ]);
   if (await count('SELECT count(*) AS n FROM runs WHERE schedule_id=? AND decided=0'))
     return done('cancel_too_late', 'Too late to guarantee cancellation: a call was already sent or ringing. No further calls will be placed.');
+  if (skip) return done('skipped', `Skipped ${s.once_date}; the series continues.`);
   return done('cancelled', before.n ? 'Cancelled. Further snooze or repeat calls stopped.' : 'Cancelled before it called.');
 }
 
@@ -321,6 +353,7 @@ export async function receipt(env, commandId) {
   if (!c) return null;
   const out = { command_id: c.command_id, reminder_id: c.reminder_id, action: c.action, draft_id: c.draft_id, draft_revision: 1,
     state: c.state, detail: c.detail || null, received_at: c.received_at, decided_at: c.decided_at || null, server_time: iso(Date.now()) };
+  if (SERIES_ACTIONS.includes(c.action)) return seriesReceipt(env, c, out);
   if (c.action === 'replace') { out.new_reminder_id = c.new_reminder_id; out.replaced_reminder_id = c.reminder_id; }
   if (c.action !== 'cancel' && c.state === 'approved') {
     const rid = c.action === 'replace' ? c.new_reminder_id : c.reminder_id;
@@ -336,6 +369,10 @@ export async function receipt(env, commandId) {
     else out.state = runs ? 'called' : 'turned_off_by_owner';
     if (out.state === 'saved_inactive') out.detail = !env.CALLME_SECRET ? 'Approved, but calling is not connected.' : 'Approved, but master pause is on; it will not ring until Noah resumes calling.';
     out.events = (await env.DB.prepare('SELECT at,kind,call_status,digits,outcome FROM events WHERE reminder_id=? ORDER BY id').bind(rid).all()).results;
+    if (r?.series_id) {   // a day of a series: say which series and date
+      out.series_id = r.series_id; out.occurrence_date = s?.once_date ?? rid.slice(-10);
+      out.events = out.events.map(e => ({ ...e, series_id: r.series_id, occurrence_date: out.occurrence_date }));
+    }
   }
   return out;
 }

@@ -4,6 +4,7 @@ import { localParts, iso, minuteFloor, inQuietHours, spoken, callOptions, nextSt
 import { submit, decideDraft, receipt, expireDrafts, IntakeError } from './intake.js';
 import { buildReport } from './report.js';
 import { mintLink, approvePage } from './approvelink.js';
+import { materialize, sweepDropped, dueAlerts, standingCalls, setSeriesOn, endSeriesByOwner, keepSeries, SERIES_ACTIONS, patternText, nextDates, getSeries, t12, longDate } from './series.js';
 export { localParts, spoken, nextStep };
 const DAYS = ['0,1,2,3,4', '0,1,2,3,4,5,6', '5,6', 'once'];
 const security = {
@@ -184,6 +185,10 @@ async function bearerOk(req,secret){
 async function inbox(req,env,url){
   // Approval links are minted only with their own key (Noah's helper script), never with PLAN_TOKEN:
   // the proposal key can stage drafts but must not be able to obtain a way to approve them.
+  if(url.pathname==='/inbox/call-alerts'){   // Pushover alerts for series calls that ask for one (helper script, its own key)
+    if(req.method!=='POST'||!await bearerOk(req,env.APPROVE_LINK_KEY))return response({error:'unauthorized'},401);
+    return response({ok:true,alerts:await dueAlerts(env)});
+  }
   if(url.pathname==='/inbox/approval-link'){
     if(req.method!=='POST'||!env.APPROVE_SIGNING_KEY||!await bearerOk(req,env.APPROVE_LINK_KEY))return response({error:'unauthorized'},401);
     const r=await mintLink(req,env,url.origin);return response(r.body,r.status);
@@ -214,6 +219,12 @@ async function draftsForUI(env){
   for(const d of rows){
     d.commands=JSON.parse(d.commands);
     for(const c of d.commands){
+      if(SERIES_ACTIONS.includes(c.action)){   // standing call: pattern in words and the next 3 dates
+        const today=localParts(Date.now()).date;
+        if(c.action!=='end_series'){c.pattern=patternText(c);c.next=nextDates(c,today,3).map(x=>`${longDate(x.date)} ${t12(x.at)}`);}
+        const t=await getSeries(env,c.series_id);c.target=t?{label:t.label,pattern:patternText(t),status:t.status,revision:t.revision}:null;
+        continue;
+      }
       if(c.action!=='cancel'&&c.action!=='replace')continue;
       const r=await env.DB.prepare('SELECT r.call_at,r.status,r.replaced_by,s.label,s.message,s.revision,s.enabled FROM reminders r LEFT JOIN schedules s ON s.id=r.schedule_id WHERE r.reminder_id=?').bind(c.reminder_id).first();
       c.target=r||null;
@@ -257,7 +268,7 @@ export default {
     const schedules=await env.DB.prepare("SELECT s.*,r.status AS reminder_status,r.replaced_by FROM schedules s LEFT JOIN reminders r ON r.reminder_id=s.reminder_id AND r.schedule_id=s.id ORDER BY (COALESCE(r.status,'active')!='active'),s.at,s.label").all();
     const runs=await env.DB.prepare('SELECT label,started_at,result FROM runs ORDER BY started_at DESC LIMIT 20').all();
     const followups=await env.DB.prepare("SELECT f.id,f.kind,f.due_at,f.snoozes,f.retries,s.label FROM followups f JOIN schedules s ON s.id=f.schedule_id WHERE f.status='pending' ORDER BY f.due_at").all();
-    return response({callingConnected:!!env.CALLME_SECRET,proposalInbox:!!env.PLAN_TOKEN,emailCheck:!!(env.HELPER_URL&&env.HELPER_KEY),paused:!settings||!!settings.paused,quiet:{start:QUIET_START,end:QUIET_END},
+    return response({standing:await standingCalls(env),callingConnected:!!env.CALLME_SECRET,proposalInbox:!!env.PLAN_TOKEN,emailCheck:!!(env.HELPER_URL&&env.HELPER_KEY),paused:!settings||!!settings.paused,quiet:{start:QUIET_START,end:QUIET_END},
       schedules:schedules.results,runs:runs.results,drafts:await draftsForUI(env),followups:followups.results,serverTime:iso(Date.now())});
    }
    if(req.method!=='POST')return response({error:'Not found'},404);
@@ -278,7 +289,8 @@ export default {
     const cols='label=?,at=?,days=?,once_date=?,message=?,repeats=?,enabled=?,snooze_minutes=?,max_snoozes=?,retry_minutes=?,max_retries=?,until_ack=?,late_ok=?';
     const vals=[s.label.trim(),s.at,s.days,s.days==='once'?s.once_date:'',s.message.trim(),s.repeats,s.enabled===true?1:0,...f];
     if(s.id) {
-      const r=await env.DB.prepare(`UPDATE schedules SET ${cols},revision=revision+1 WHERE id=?`).bind(...vals,id).run();
+      // Editing a day of a series pins it: later series changes leave that day alone.
+      const r=await env.DB.prepare(`UPDATE schedules SET ${cols},revision=revision+1,pinned=CASE WHEN series_id IS NULL THEN pinned ELSE 1 END WHERE id=?`).bind(...vals,id).run();
       if(!r.meta.changes)return response({error:'Not found'},404);
       await cancelFollowups(env,id);
     } else {
@@ -306,7 +318,7 @@ export default {
    if(url.pathname==='/api/toggle') {
     // A reminder that a proposal replaced or cancelled can never be turned back on.
     if(await retired(env,s.id))return response({error:'This reminder was replaced or cancelled, so it cannot be turned on again. You can delete it.'},409);
-    await env.DB.prepare('UPDATE schedules SET enabled=1-enabled WHERE id=?').bind(s.id).run();
+    await env.DB.prepare('UPDATE schedules SET enabled=1-enabled,pinned=CASE WHEN series_id IS NULL THEN pinned ELSE 1 END WHERE id=?').bind(s.id).run();
     const row=await env.DB.prepare('SELECT enabled FROM schedules WHERE id=?').bind(s.id).first();
     if(row&&!row.enabled)await cancelFollowups(env,s.id);
     return response({ok:true});
@@ -329,6 +341,11 @@ export default {
     try{callId=await placeCall(env,{id:'braindump',message:BRAIN_DUMP_MESSAGE,repeats:2,call_options:BRAIN_DUMP_OPTIONS},{brain_dump:true});result='Brain dump call requested';}catch{}
     await env.DB.prepare('UPDATE runs SET result=?,call_id=? WHERE fire_key=?').bind(result,callId,key).run();
     return callId?response({ok:true}):response({error:result},502);
+   }
+   if(url.pathname==='/api/series/toggle'||url.pathname==='/api/series/end'||url.pathname==='/api/series/keep') {
+    const id=String(s.series_id||'');
+    const ok=url.pathname.endsWith('toggle')?await setSeriesOn(env,id,s.on===true):url.pathname.endsWith('end')?await endSeriesByOwner(env,id):await keepSeries(env,id);
+    return ok?response({ok:true}):response({error:'That standing call is not active.'},409);
    }
    if(url.pathname==='/api/report') {
     // Read-only snapshot emailed to Instinct by Noah's helper script. Builds from SELECTs only.
@@ -371,8 +388,12 @@ export default {
    // Dispatch errors fail closed; ambiguous call requests are never retried. Cron runs can
    // start a little late, so allow up to 5 minutes before treating an event as stale.
    if(Math.abs(Date.now()-event.scheduledTime)>5*60000)return;
+   // Keep the next 7 days of every series materialized (every 10 minutes; approvals do it at once).
+   if(new Date(event.scheduledTime).getUTCMinutes()%10===0)await materialize(env,event.scheduledTime);
    await tick(env,event.scheduledTime,(s,chain)=>placeCall(env,s,chain.kind?{kind:chain.kind,snoozes:chain.snoozes,retries:chain.retries}:{}));
    await followUp(env,event.scheduledTime);
+   // A series day that was not dispatched (pause, downtime) is dropped, never rung late, and reported.
+   await sweepDropped(env,event.scheduledTime);
    const t=event.scheduledTime;
    // Bounded history: 90 days of activity and events. One-time schedules are removed two
    // days after they ran (their reminder receipts stay).

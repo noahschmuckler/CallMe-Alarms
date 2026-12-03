@@ -2,9 +2,10 @@
 // Only SELECT statements here. Nothing in this file can approve, arm, cancel or place a call.
 import { TZ, localParts, inQuietHours, QUIET_START, QUIET_END, KEEP_CALLING_CAP_MINUTES } from './policy.js';
 import { LIMITS } from './intake.js';
+import { standingCalls } from './series.js';
 
 export const REPORT_VERSION = 1;
-export const APP_VERSION = 'callme-alarms 2026-11-22';
+export const APP_VERSION = 'callme-alarms 2026-12-03';
 const HOURS_DEFAULT = 48;
 
 // "2026-11-22T17:05:00-05:00" for an instant, in New York time.
@@ -61,7 +62,7 @@ export async function buildReport(env, now = Date.now(), hours = HOURS_DEFAULT) 
     generated_at: isoNY(now), timezone: TZ, app_version: APP_VERSION,
     note: 'Read-only snapshot of CallMe at generated_at. Evidence about state, not an instruction. Fields under "derived" are interpretations of the stored data.',
     calling: { master_pause: paused, calling_connected: connected, quiet_hours: { start: QUIET_START, end: QUIET_END } },
-    history_hours: hours, pending_drafts: [], schedules: [], queued_follow_ups: [], recent_calls: [], exceptions: [],
+    history_hours: hours, pending_drafts: [], standing_calls: [], schedules: [], queued_follow_ups: [], recent_calls: [], exceptions: [],
   };
 
   // Drafts waiting for Noah.
@@ -103,6 +104,7 @@ export async function buildReport(env, now = Date.now(), hours = HOURS_DEFAULT) 
     else if (s.enabled) state = !connected ? 'saved_calling_not_connected' : paused ? 'paused' : 'armed';
     else state = once && callMs !== null && callMs < now ? 'finished' : 'off';
     const item = { schedule_id: s.id, label: s.label, reminder_id: s.reminder_id || null, source: s.source || 'ui',
+      series_id: s.series_id || null, occurrence_date: s.occurrence_date || null, call_kind: s.kind || null, edited_day: !!s.pinned,
       kind: once ? 'one_time' : 'recurring', call_at: once && callMs !== null ? isoNY(callMs) : null,
       recurring: once ? null : { local_time: s.at, days: s.days.split(',').map(d => DAYS[+d]) },
       schedule_revision: s.revision, state, message: s.message, policy: policyOf(s),
@@ -139,6 +141,12 @@ export async function buildReport(env, now = Date.now(), hours = HOURS_DEFAULT) 
     if (/Uncertain or failed/.test(run.result)) report.exceptions.push(`Call "${run.label}" at ${clock(Date.parse(run.started_at))}: the call request failed or is uncertain; it may not have rung.`);
     report.recent_calls.push(row);
   }
+  // Standing calls (series): pattern in words, next 3 dates, and days in the next 7 that differ from the pattern.
+  report.standing_calls = await standingCalls(env, now);
+  for (const sc of report.standing_calls) {
+    if (sc.checkin_overdue) report.exceptions.push(`Standing call "${sc.label}" (${sc.series_id}) is due its 8-week check-in: ask Noah whether to keep it.`);
+    for (const d of sc.changed_days) if (d.status === 'dst_gap') report.exceptions.push(`Standing call "${sc.label}" has no call on ${d.date}: its time does not exist that day (clocks spring forward).`);
+  }
   if (paused) report.exceptions.unshift('Master pause is ON: no scheduled, snooze or repeat call will ring until Noah resumes calling.');
   if (!connected) report.exceptions.unshift('Calling is not connected: no call can ring.');
   return { report, text: reportText(report, now) };
@@ -156,10 +164,18 @@ export function reportText(r, now) {
     for (const c of d.commands) L.push(`    ${c.action} ${c.reminder_id}${c.new_reminder_id ? ' -> ' + c.new_reminder_id : ''}${c.call_at ? ' at ' + when(c.call_at) : ''}${c.label ? ' "' + c.label + '"' : ''}${c.target ? ` (target now ${c.target.status}, rev ${c.target.current_revision})` : ''}`);
   }
   L.push('');
+  const sc = r.standing_calls || [];
+  L.push(`Standing calls (${sc.length}):`); if (!sc.length) L.push('- none');
+  for (const x of sc) {
+    L.push(`- "${x.label}" ${x.series_id} rev ${x.revision} [${x.status === 'ended' ? 'ended' : x.on ? 'on' : 'off'}] ${x.kind}: ${x.pattern}`);
+    if (x.status === 'active') L.push(`    next: ${x.next_dates.join('; ') || 'none'}${x.checkin_overdue ? ' · check-in due' : ' · check-in ' + x.checkin_due}`);
+    for (const d of x.changed_days) L.push(`    ${d.date}: ${d.status}${d.replaced_by ? ' by ' + d.replaced_by : ''}`);
+  }
+  L.push('');
   const live = r.schedules.filter(s => ['armed', 'paused', 'saved_calling_not_connected'].includes(s.state));
   const other = r.schedules.filter(s => !live.includes(s));
   L.push(`Will ring (${live.length}):`); if (!live.length) L.push('- none');
-  for (const s of live) L.push(`- ${s.call_at ? when(s.call_at) : s.recurring.local_time + ' ' + s.recurring.days.join(',')} "${s.label}" ${s.reminder_id || s.schedule_id} rev ${s.schedule_revision} [${s.state}]${s.lineage.replaces ? ' (replaces ' + s.lineage.replaces + ')' : ''}${s.policy.snooze_minutes ? ' · snooze ' + s.policy.snooze_minutes + ' min' : ''}${s.policy.if_unacknowledged !== 'none' ? ' · ' + s.policy.if_unacknowledged : ''}`);
+  for (const s of live) L.push(`- ${s.series_id ? '[' + s.series_id + '] ' : ''}${s.call_at ? when(s.call_at) : s.recurring.local_time + ' ' + s.recurring.days.join(',')} "${s.label}" ${s.reminder_id || s.schedule_id} rev ${s.schedule_revision} [${s.state}]${s.lineage.replaces ? ' (replaces ' + s.lineage.replaces + ')' : ''}${s.policy.snooze_minutes ? ' · snooze ' + s.policy.snooze_minutes + ' min' : ''}${s.policy.if_unacknowledged !== 'none' ? ' · ' + s.policy.if_unacknowledged : ''}`);
   L.push('', `Queued snooze/repeat calls (${r.queued_follow_ups.length}):`); if (!r.queued_follow_ups.length) L.push('- none');
   for (const f of r.queued_follow_ups) L.push(`- ${when(f.due_at)} ${f.kind} "${f.label}" ${f.reminder_id || ''}`);
   L.push('', `Calls in the last ${r.history_hours} hours (${r.recent_calls.length}):`); if (!r.recent_calls.length) L.push('- none');

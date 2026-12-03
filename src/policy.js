@@ -15,6 +15,16 @@ export function localParts(ms) {
   return { date: `${p.year}-${p.month}-${p.day}`, at: `${p.hour}:${p.minute}`, day: String(['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].indexOf(p.weekday)) };
 }
 export const iso = ms => new Date(ms).toISOString();
+// Calendar helpers for local New York dates ("2026-12-09").
+export const addDays = (date, n) => new Date(Date.parse(date + 'T12:00:00Z') + n * 86400000).toISOString().slice(0, 10);
+export const weekdayOf = date => (new Date(date + 'T12:00:00Z').getUTCDay() + 6) % 7;   // 0 = Monday ... 6 = Sunday
+// The instant of a New York wall-clock time. null when that time does not exist (skipped by the
+// spring-forward change); the first instance when it happens twice (fall-back).
+export function localToMs(date, at) {
+  const guess = Date.parse(`${date}T${at}:00Z`);
+  const hits = [3, 4, 5, 6].map(h => guess + h * 3600000).filter(ms => { const l = localParts(ms); return l.date === date && l.at === at; });
+  return hits.length ? Math.min(...hits) : null;
+}
 export const minuteFloor = ms => Math.floor(ms / 60000) * 60000;
 export const inQuietHours = at => at >= QUIET_START || at < QUIET_END;
 export const clock = ms => new Date(ms).toLocaleTimeString('en-US', { timeZone: TZ, hour: 'numeric', minute: '2-digit' });

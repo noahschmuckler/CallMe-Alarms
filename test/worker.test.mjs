@@ -40,6 +40,8 @@ test('migration: old production schema upgrades; quiet-hour schedules stay allow
   DB.raw.exec(readFileSync('migrations/0001_snooze_retry_proposals.sql','utf8'));
   DB.raw.exec(readFileSync('migrations/0002_replace_command.sql','utf8'));
   DB.raw.exec(readFileSync('migrations/0003_approval_links.sql','utf8'));
+  DB.raw.exec(readFileSync('migrations/0004_series.sql','utf8'));
+  assert.equal(DB.raw.prepare("SELECT pinned FROM schedules WHERE id='a'").get().pinned,0);
   assert.deepEqual(DB.raw.prepare('SELECT id,late_ok,snooze_minutes,until_ack FROM schedules ORDER BY id').all().map(r=>({...r})),[{id:'a',late_ok:1,snooze_minutes:0,until_ack:0},{id:'b',late_ok:0,snooze_minutes:0,until_ack:0}]);
   assert.equal(DB.raw.prepare('SELECT decided FROM runs').get().decided,1);
 });

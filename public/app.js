@@ -71,7 +71,18 @@ function renderDrafts(){
   const list=el('ol','plan-calls');
   for(const c of d.commands){
    const li=el('li');
-   if(c.action==='cancel'){
+   if(c.action==='create_series'||c.action==='replace_series'){
+    const t=c.target,q=c.policy?.allow_quiet_hours;
+    li.append(el('div','plan-when',c.action==='create_series'?'NEW STANDING CALL':'CHANGE STANDING CALL'),
+     ...(c.action==='replace_series'?[el('div','muted',`Now: ${t?t.pattern:'unknown series'} · revision ${t?.revision??'?'} (expects ${c.expected_revision})`)]:[]),
+     el('strong','',c.label),el('div','plan-when',c.pattern),el('div','muted','Next: '+c.next.join(' · ')),
+     el('div','quote','“'+spokenText({...c,...c.policy})+'”'),el('div','muted',extras({...c.policy,message:c.message})+(c.pushover_alert?' · Pushover alert with each call':'')),
+     el('div','muted',`Calls your phone ending 0221 · series ${c.series_id} · runs until turned off; CallMe asks you every 8 weeks whether to keep it`+(c.action==='replace_series'?' · days you edited by hand stay as you set them':'')));
+    if(q)li.append(el('div','danger-text','Quiet hours: approving this allows calls between 10:30 PM and 5:00 AM.'));
+   } else if(c.action==='end_series'){
+    const t=c.target;
+    li.append(el('div','plan-when danger-text','END STANDING CALL'),el('strong','',t?.label||c.series_id),el('div','muted',(t?`${t.pattern} · ${t.status} · revision ${t.revision} (expects ${c.expected_revision})`:'Unknown series')+(c.end_date?` · last day ${longDate(c.end_date)}`:'')));
+   } else if(c.action==='cancel'){
     const t=c.target;
     li.append(el('div','plan-when danger-text','CANCEL'),el('strong','',t?.label||c.reminder_id),el('div','muted',t?`${et(t.call_at)} ET · currently ${t.status==='cancelled'?'already cancelled':t.enabled?'armed':'already ran or turned off'} · revision ${t.revision??'?'} (expects ${c.expected_revision})`:'Unknown reminder'),el('div','muted','Reminder '+c.reminder_id));
    } else if(c.action==='replace'){
@@ -90,6 +101,7 @@ function renderDrafts(){
     li.append(el('div','plan-when',`${longDate(c.local.date)} · ${t12(c.local.at)} ${c.timezone} (UTC${c.local.offset}) · ${until(c.call_at)}`),el('strong','',c.label),
      el('div','quote','“'+spokenText({...c,...c.policy})+'”'),el('div','muted',extras({...c.policy,message:c.message})),
      el('div','muted',`Calls your phone ending 0221 · reminder ${c.reminder_id}`+(c.planned_text_at?` · text planned ${et(c.planned_text_at)} ET`:'')));
+    if(c.replaces_default)li.append(el('div','danger-text',`Replaces your default wake-up that morning (${c.replaces_default}). You get one call, not two.`));
     if(q)li.append(el('div','danger-text','Quiet hours: approving this allows a call between 10:30 PM and 5:00 AM.'));
    }
    list.append(li);
@@ -131,7 +143,7 @@ function render() {
  // Past one-time calls and replaced/cancelled reminders go in the collapsed drawer, not the main list.
  const nowLocal=new Date().toLocaleString('sv-SE',{timeZone:'America/New_York'}).slice(0,16).replace(' ','T');
  const isPast=s=>{const gone=s.reminder_status&&s.reminder_status!=='active';return gone||(s.days==='once'&&!s.enabled&&`${s.once_date}T${s.at}`<nowLocal);};
- const past=state.schedules.filter(isPast);const current=state.schedules.filter(s=>!isPast(s));
+ const past=state.schedules.filter(s=>isPast(s)&&(!s.series_id||s.reminder_status==='replaced'||s.pinned));const current=state.schedules.filter(s=>!isPast(s)&&!s.series_id);renderStanding();
  $('past-drawer').hidden=!past.length;$('past-summary').textContent=`Past, replaced and cancelled (${past.length})`;
  for(const s of past.sort((a,b)=>(b.once_date+b.at).localeCompare(a.once_date+a.at))){
   const gone=s.reminder_status&&s.reminder_status!=='active';
@@ -150,7 +162,7 @@ function render() {
   if(gone)card.append(el('p','danger-text',s.reminder_status==='replaced'?`Replaced by reminder ${s.replaced_by}. This one will not ring.`:'Cancelled by an approved proposal. This one will not ring.'));
   card.append(el('div','time',s.at),el('div','muted',(s.days==='once'?shortDate(s.once_date)+' · One time':dayNames[s.days])+' · Eastern Time'+(s.reminder_id?` · reminder ${s.reminder_id} rev ${s.revision}`:'')),el('div','quote',spokenText(s)),el('p','muted',extras(s)));
   const actions=el('div','actions');
-  const edit=el('button','secondary','Edit');edit.onclick=()=>{for(const key of ['id','label','at','days','message','repeats','snooze_minutes'])$(key).value=s[key];$('if_unacknowledged').value=mode(s);$('retry_minutes').value=s.retry_minutes||3;$('max_retries').value=s.max_retries||2;$('late_ok').checked=!!s.late_ok;$('once').value=s.once_date;$('enabled').checked=!!s.enabled;$('form-title').textContent='Edit schedule';$('cancel').hidden=false;dates();$('editor').scrollIntoView({behavior:'smooth',block:'start'});};
+  const edit=el('button','secondary','Edit');edit.onclick=()=>editSchedule(s);
   const toggle=el('button','secondary',s.enabled?'Turn off':'Turn on');toggle.onclick=async()=>{if(s.enabled||await confirmAction('Turn on this schedule?',state.paused?'Master pause is still on. This schedule can call after you resume calling.':'This schedule can place a call at its next selected time. Existing call-service charges apply.','Turn on'))await change('toggle',{id:s.id});};
   const del=el('button','danger','Delete');del.onclick=async()=>{if(await confirmAction('Delete this schedule?',s.label+' at '+s.at+' will be removed. Past activity stays in your history.','Delete schedule'))await change('delete',{id:s.id});};
   const test=el('button','secondary','Test call now');test.disabled=!state.callingConnected;test.onclick=async()=>{if(await confirmAction('Call your phone now?','Places one real call with this message right away, even while calling is paused. Existing call-service charges apply.','Call now'))await change('test',{id:s.id});};
@@ -160,6 +172,7 @@ function render() {
  if(!state.runs.length)$('activity').append(el('p','muted','No scheduled calls have run yet.'));
  for(const r of state.runs){const item=el('div','activity');item.append(el('strong','',r.label),el('br'),document.createTextNode(new Date(r.started_at).toLocaleString('en-US',{timeZone:'America/New_York'})+' ET · '+r.result));$('activity').append(item);}
 }
+function editSchedule(s){for(const key of ['id','label','at','days','message','repeats','snooze_minutes'])$(key).value=s[key];$('if_unacknowledged').value=mode(s);$('retry_minutes').value=s.retry_minutes||3;$('max_retries').value=s.max_retries||2;$('late_ok').checked=!!s.late_ok;$('once').value=s.once_date;$('enabled').checked=!!s.enabled;$('form-title').textContent='Edit schedule';$('cancel').hidden=false;dates();$('editor').scrollIntoView({behavior:'smooth',block:'start'});}
 $('days').onchange=dates;
 $('snooze_minutes').onchange=policyFields;$('if_unacknowledged').onchange=policyFields;
 $('braindump').onclick=async()=>{if(busy)return;busy=true;error('');const b=$('braindump');b.disabled=true;
@@ -193,3 +206,39 @@ $('editor').onsubmit=async event=>{
  try {await api('save',s);reset();await refresh();$('status').textContent='Schedule saved. '+(state.paused?'All calling remains paused.':'Only enabled schedules can call.');}catch(e){error(e.message);}finally{busy=false;$('save').disabled=false;}
 };
 refresh().catch(e=>{error(e.message);$('status').textContent='Could not load your schedules. No changes were made.';});
+// Standing calls (series): one card each, with the next 7 days. Editing or skipping a day only changes that day.
+function renderStanding(){
+ const box=$('standing');box.replaceChildren();
+ const list=(state.standing||[]).filter(x=>x.status==='active');
+ box.hidden=!list.length;if(!list.length)return;
+ box.append(el('div','top schedules-heading'),);box.firstChild.append(el('h2','','Standing calls'),el('span','badge','Repeat until turned off'));
+ for(const x of list){
+  const card=el('article','card'+(x.on?'':' retired'));const top=el('div','top');
+  top.append(el('h3','',x.label),el('span','badge'+(x.on?' on':''),x.on?'On':'Off'));
+  card.append(top,el('div','plan-when',x.pattern),el('div','quote','“'+x.message+'”'),
+   el('p','muted',extras({...x.policy,message:x.message})+(x.pushover_alert?' · Pushover alert with each call':'')+` · series ${x.series_id} rev ${x.revision}.`));
+  if(x.checkin_overdue)card.append(el('p','danger-text','8-week check-in: do you still want this call?'));
+  const days=el('div');
+  for(const s of state.schedules.filter(s=>s.series_id===x.series_id&&s.days==='once').sort((a,b)=>(a.once_date+a.at).localeCompare(b.once_date+b.at))){
+   const gone=s.reminder_status&&s.reminder_status!=='active';
+   const nowLocal=new Date().toLocaleString('sv-SE',{timeZone:'America/New_York'}).slice(0,16).replace(' ','T');
+   if(`${s.once_date}T${s.at}`<nowLocal)continue;
+   const row=el('div','past-row');const info=el('div');
+   const what=gone?({replaced:'Replaced'+(s.replaced_by?' by '+s.replaced_by:''),skipped:'Skipped',ended:'Ended',removed:'Removed by a series change',dropped:'Not placed'}[s.reminder_status]||s.reminder_status):s.enabled?(s.pinned?'On · edited':'On'):'Off for this day';
+   info.append(el('strong','',`${shortDate(s.once_date)} · ${t12(s.at)}`),el('div','muted',what));row.append(info);
+   if(!gone){
+    const acts=el('div','actions');
+    const edit=el('button','secondary small','Edit day');edit.onclick=()=>editSchedule(s);
+    const tog=el('button','secondary small',s.enabled?'Skip day':'Turn day on');tog.onclick=async()=>{if(!s.enabled||await confirmAction('Skip this day?',`No call on ${shortDate(s.once_date)}. The rest of "${x.label}" is unchanged.`,'Skip day'))await change('toggle',{id:s.id});};
+    acts.append(edit,tog);row.append(acts);
+   }
+   days.append(row);
+  }
+  card.append(days);
+  const actions=el('div','actions');
+  const onoff=el('button','secondary',x.on?'Turn off':'Turn on');onoff.onclick=async()=>{if(x.on?await confirmAction('Turn off this standing call?','No call from it until you turn it back on. Missed days are not made up.','Turn off'):await confirmAction('Turn on this standing call?','Its upcoming days can call again. Existing call-service charges apply.','Turn on'))await change('series/toggle',{series_id:x.series_id,on:!x.on});};
+  const end=el('button','danger','End');end.onclick=async()=>{if(await confirmAction('End this standing call?','All its upcoming days are removed. Instinct would need your approval to start it again.','End it'))await change('series/end',{series_id:x.series_id});};
+  if(x.checkin_overdue){const keep=el('button','','Keep it');keep.onclick=()=>change('series/keep',{series_id:x.series_id});actions.append(keep);}
+  actions.append(onoff,end);card.append(actions);box.append(card);
+ }
+}
